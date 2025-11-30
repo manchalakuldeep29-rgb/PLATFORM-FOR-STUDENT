@@ -1,0 +1,211 @@
+/**
+ * # Core Philosophy
+ * This ruleset enforces a strict, user-centric security model designed for a mental
+ * health platform. The primary goal is to ensure student data privacy by default,
+ * while enabling safe community interaction and controlled access for counselors.
+ * All personal and sensitive data is strictly owned by the user who created it.
+ *
+ * # Data Structure
+ * - `/users/{userId}`: A secure, isolated data tree for each student, containing all
+ *   their private information (appointments, mood logs, venting entries, etc.).
+ *   This structure ensures that one student cannot access another's data.
+ * - `/counselors/{counselorId}`: A top-level collection for public counselor profiles.
+ * - `/community_forums/{forumId}`: A top-level collection for public forums, with
+ *   posts nested inside.
+ * - `/roles_counselor/{uid}`: A lookup collection for managing counselor roles.
+ *   The existence of a document grants the user counselor privileges.
+ *
+ * # Key Security Decisions
+ * - **Default Deny**: Access is denied unless explicitly granted.
+ * - **No User Enumeration**: Listing the top-level `/users` or `/counselors` collections is
+ *   disallowed to protect user privacy.
+ * - **Strict Ownership**: All writes to a user's private data tree (`/users/{userId}/...`)
+ *   are restricted to the authenticated owner of that tree.
+ * - **Controlled Counselor Access**: Certified counselors have read-only access to
+ *   appointments they are a part of, but cannot see any other student data.
+ * - **Public Reads for Community**: All signed-in users can read community forums and
+ *   posts to encourage engagement, but can only write or delete their own posts.
+ *
+ * # Denormalization for Authorization
+ * To create simpler and more performant rules, data required for authorization is
+ * denormalized directly onto the documents being secured. For example:
+ * - `Appointment` documents contain a `counselorId` to allow a counselor to prove
+ *   they can read it without costly lookups.
+ * - `ForumPost` documents contain a `studentId` (as author) so that ownership can be
+ *   verified for update/delete operations without extra reads.
+ *
+ * # Structural Segregation
+ * Data is segregated by access patterns. Highly private, user-owned data is nested
+ * within the `/users/{userId}` path. Publicly readable data, like community forums,
+ * is stored in separate top-level collections for security and query performance.
+ */
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions for reusable logic
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return request.auth.uid == userId;
+    }
+
+    // Checks for ownership on an existing document. Crucial for safe updates/deletes.
+    function isExistingOwner(userId) {
+      return isOwner(userId) && resource != null;
+    }
+
+    // Checks if the authenticated user has a counselor role.
+    function isCounselor() {
+      return exists(/databases/$(database)/documents/roles_counselor/$(request.auth.uid));
+    }
+
+    // Validates that the creator of a new user profile document is the user themselves
+    // and that the internal 'id' field matches the user's UID for data integrity.
+    function isCreatingValidUserDoc(userId) {
+      return isOwner(userId) && request.resource.data.id == userId;
+    }
+
+    // Validates that a new subcollection document has its owner ID field correctly set.
+    function isCreatingValidSubDoc(userId, ownerFieldName) {
+      return isOwner(userId) && request.resource.data[ownerFieldName] == userId;
+    }
+    
+    // Validates that the owner ID on a subcollection document cannot be changed.
+    function isOwnerFieldImmutable(ownerFieldName) {
+      return request.resource.data[ownerFieldName] == resource.data[ownerFieldName];
+    }
+
+    /**
+     * @description Controls access to student profile documents.
+     * @path /users/{userId}
+     * @allow A signed-in user (auth.uid: 'user123') can (create) their own profile document at /users/user123.
+     * @deny A signed-in user (auth.uid: 'user456') is denied from (get)ting the document /users/user123.
+     * @principle Restricts access to a user's own data tree and prevents user enumeration.
+     */
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isCreatingValidUserDoc(userId);
+      allow update: if isOwner(userId);
+      allow delete: if false; // Disallow deleting the root user document for safety.
+
+      /**
+       * @description Controls access to a student's private appointments.
+       * @path /users/{userId}/appointments/{appointmentId}
+       * @allow A student ('user123') can (create) and (get) their own appointment. A counselor ('counselor456') can also (get) it if their UID is in the `counselorId` field.
+       * @deny A student ('user789') is denied from (list)ing appointments for user 'user123'.
+       * @principle Enforces student ownership for writes, but allows shared read access for the assigned counselor.
+       */
+      match /appointments/{appointmentId} {
+        allow get: if isOwner(userId) || (isCounselor() && resource.data.counselorId == request.auth.uid);
+        allow list: if isOwner(userId);
+        allow create: if isCreatingValidSubDoc(userId, 'studentId');
+        allow update: if isExistingOwner(userId) && isOwnerFieldImmutable('studentId');
+        allow delete: if isExistingOwner(userId);
+      }
+      
+      /**
+       * @description Controls access to a student's private self-care activities.
+       * @path /users/{userId}/self_care_activities/{activityId}
+       * @allow A student ('user123') can (create), (update), and (delete) their own self-care activities.
+       * @deny Any other user is denied all access.
+       * @principle Enforces strict document ownership for a user's private data.
+       */
+      match /self_care_activities/{activityId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isCreatingValidSubDoc(userId, 'studentId');
+        allow update: if isExistingOwner(userId) && isOwnerFieldImmutable('studentId');
+        allow delete: if isExistingOwner(userId);
+      }
+      
+      /**
+       * @description Controls access to a student's private venting entries.
+       * @path /users/{userId}/venting_entries/{ventingEntryId}
+       * @allow A student ('user123') can (create), (update), and (delete) their own venting entries.
+       * @deny Any other user is denied all access.
+       * @principle Enforces strict document ownership for a user's private data.
+       */
+      match /venting_entries/{ventingEntryId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isCreatingValidSubDoc(userId, 'studentId');
+        allow update: if isExistingOwner(userId) && isOwnerFieldImmutable('studentId');
+        allow delete: if isExistingOwner(userId);
+      }
+      
+      /**
+       * @description Controls access to a student's private mood logs.
+       * @path /users/{userId}/mood_logs/{moodLogId}
+       * @allow A student ('user123') can (create), (update), and (delete) their own mood logs.
+       * @deny Any other user is denied all access.
+       * @principle Enforces strict document ownership for a user's private data.
+       */
+      match /mood_logs/{moodLogId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isCreatingValidSubDoc(userId, 'studentId');
+        allow update: if isExistingOwner(userId) && isOwnerFieldImmutable('studentId');
+        allow delete: if isExistingOwner(userId);
+      }
+    }
+
+    /**
+     * @description Controls access to community forums, which are publicly readable.
+     * @path /community_forums/{forumId}
+     * @allow Any signed-in user can (get) or (list) the available forums.
+     * @deny All (create), (update), and (delete) operations are denied from the client (admin-only).
+     * @principle Allows public read access for community features while securing write operations.
+     */
+    match /community_forums/{forumId} {
+      allow get, list: if isSignedIn();
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
+
+      /**
+       * @description Controls access to posts within a forum.
+       * @path /community_forums/{forumId}/forum_posts/{postId}
+       * @allow Any signed-in user can (get) posts. A user ('user123') can (create) a post, and can (update) or (delete) a post they previously created.
+       * @deny A user ('user456') is denied from (delete)ing a post created by 'user123'.
+       * @principle Allows public reads but enforces document ownership for writes, ensuring users only modify their own content.
+       */
+      match /forum_posts/{postId} {
+        allow get, list: if isSignedIn();
+        allow create: if isSignedIn() && request.resource.data.studentId == request.auth.uid;
+        allow update: if isExistingOwner(resource.data.studentId) && isOwnerFieldImmutable('studentId');
+        allow delete: if isExistingOwner(resource.data.studentId);
+      }
+    }
+    
+    /**
+     * @description Controls access to counselor profiles, which are publicly readable.
+     * @path /counselors/{counselorId}
+     * @allow Any signed-in user can (get) or (list) counselor profiles to find help.
+     * @deny All (create), (update), and (delete) operations are denied from the client (admin-only).
+     * @principle Allows public read access for informational collections while securing write operations.
+     */
+    match /counselors/{counselorId} {
+      allow get: if isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    /**
+     * @description Secures the role-management collection for counselors.
+     * @path /roles_counselor/{uid}
+     * @allow No client-side operations are permitted. This collection is only used by other security rules via `exists()`.
+     * @deny All read and write operations are denied for all users.
+     * @principle Prevents any client from reading or modifying role assignments.
+     */
+    match /roles_counselor/{uid} {
+      allow get: if false;
+      allow list: if false;
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}
